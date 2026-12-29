@@ -69,22 +69,51 @@ function getExpiryDate($createdAt)
     return $expiryDate->format('M d, Y');
 }
 
-// Pagination settings
 $records_per_page = 10;
-$page = isset($_GET['page']) && is_numeric($_GET['page']) ? (int)$_GET['page'] : 1;
-$offset = ($page - 1) * $records_per_page;
+$page = max(1, (int)($_GET['page'] ?? 1));
+$search = is_string($_GET['q'] ?? null) ? trim($_GET['q']) : '';
+$tab = in_array($_GET['tab'] ?? '', ['client', 'brand'], true) ? $_GET['tab'] : 'all';
+$where = $tab === 'all' ? '' : " WHERE LOWER(domain_for) = '$tab'";
+$total_records = (int)$conn->query("SELECT COUNT(*) FROM domains")->fetch_row()[0];
 
-// Get total records count
-$count_sql = "SELECT COUNT(*) as total FROM domains";
-$count_result = $conn->query($count_sql);
-$total_records = $count_result->fetch_assoc()['total'];
-$total_pages = ceil($total_records / $records_per_page);
+function pageLink($number, $search, $tab) {
+    return '?' . htmlspecialchars(http_build_query([
+        'page' => $number, 'q' => $search, 'tab' => $tab
+    ]), ENT_QUOTES);
+}
 
-// Fetch domains with pagination
-$sql = "SELECT * FROM domains ORDER BY id DESC LIMIT $records_per_page OFFSET $offset";
-$result = $conn->query($sql);
-
-// No longer using time threshold, using is_viewed instead
+if ($search === '') {
+    $count = $tab === 'all' ? $total_records :
+        (int)$conn->query("SELECT COUNT(*) FROM domains$where")->fetch_row()[0];
+    $total_pages = (int)ceil($count / $records_per_page);
+    $page = min($page, max(1, $total_pages));
+    $offset = ($page - 1) * $records_per_page;
+    $rows = $conn->query("SELECT * FROM domains$where ORDER BY id DESC LIMIT $records_per_page OFFSET $offset")->fetch_all(MYSQLI_ASSOC);
+} else {
+    // Stream records so displayed dates and status use the same rules as the table.
+    $result = $conn->query("SELECT * FROM domains$where ORDER BY id DESC", MYSQLI_USE_RESULT);
+    $rows = [];
+    $count = 0;
+    while ($row = $result->fetch_assoc()) {
+        $date = $row['client_date'] ?? $row['created_at'];
+        $fields = array_diff_key($row, ['is_viewed' => true, 'email_sent' => true]);
+        $fields[] = strip_tags(getDomainStatus($row['registration_tenure'], $date, $row['email_sent']));
+        $fields[] = getExpiryDate($date);
+        $fields[] = (new DateTime($date, new DateTimeZone('UTC')))
+            ->setTimezone(new DateTimeZone('Asia/Karachi'))->format('M d, Y');
+        if (mb_stripos(implode("\n", $fields), $search, 0, 'UTF-8') === false) {
+            continue;
+        }
+        if (intdiv($count++, $records_per_page) + 1 === $page) {
+            $rows[] = $row;
+        }
+    }
+    $total_pages = (int)ceil($count / $records_per_page);
+    if ($page > max(1, $total_pages)) {
+        header('Location: all-domains.php?' . http_build_query(['q' => $search, 'tab' => $tab]));
+        exit;
+    }
+}
 ?>
 
 <!DOCTYPE html>
@@ -695,7 +724,7 @@ $result = $conn->query($sql);
                 <a href="index.php" class="back-link">← Back to Form</a>
                 <div class="headerRight">
                     <div class="header-search">
-                        <input type="text" id="searchInput" class="email-input" placeholder="🔍 Search domains..." onkeyup="filterCards()" autocomplete="new-password" readonly onfocus="this.removeAttribute('readonly')">
+                        <input type="text" id="searchInput" class="email-input" placeholder="🔍 Search domains..." value="<?= htmlspecialchars($search, ENT_QUOTES) ?>" oninput="scheduleSearch()" autocomplete="new-password" readonly onfocus="this.removeAttribute('readonly')">
                     </div>
                     <button id="deleteSelectedBtn" class="logout-btn emailBtn" style="display: none; background: linear-gradient(135deg, #dc2626, #ef4444); box-shadow: 0 4px 12px rgba(220, 38, 38, 0.25);" onclick="deleteSelected()">Delete Selected</button>
                     <a href="emails.php" class="logout-btn emailBtn">All Emails</a>
@@ -742,12 +771,10 @@ $result = $conn->query($sql);
                     </tr>
                 </thead>
                 <tbody>
-                    <?php if ($result->num_rows > 0): ?>
+                    <?php if ($rows): ?>
                         <?php
-                        // Reset result pointer to use it again
-                        $result->data_seek(0);
-                        $serialNumber = 1;
-                        while ($row = $result->fetch_assoc()):
+                        $serialNumber = ($page - 1) * $records_per_page + 1;
+                        foreach ($rows as $row):
                             // Store data as JSON for modal
                             $rowData = json_encode($row);
                         ?>
@@ -771,10 +798,10 @@ $result = $conn->query($sql);
                                     <?php endif; ?>
                                 </td>
                             </tr>
-                        <?php endwhile; ?>
+                        <?php endforeach; ?>
                     <?php else: ?>
                         <tr>
-                            <td colspan="9" class="no-data">No domain data found in the database.</td>
+                            <td colspan="9" class="no-data">No matching domains found.</td>
                         </tr>
                     <?php endif; ?>
                 </tbody>
@@ -783,19 +810,19 @@ $result = $conn->query($sql);
             <!-- Pagination -->
             <div class="pagination">
                 <?php if ($page > 1): ?>
-                    <a href="?page=<?php echo $page - 1; ?>" class="pagination-btn">Previous</a>
+                    <a href="<?= pageLink($page - 1, $search, $tab) ?>" class="pagination-btn">Previous</a>
                 <?php endif; ?>
 
                 <?php for ($i = 1; $i <= $total_pages; $i++): ?>
                     <?php if ($i == $page): ?>
                         <span class="pagination-btn active"><?php echo $i; ?></span>
                     <?php else: ?>
-                        <a href="?page=<?php echo $i; ?>" class="pagination-btn"><?php echo $i; ?></a>
+                        <a href="<?= pageLink($i, $search, $tab) ?>" class="pagination-btn"><?php echo $i; ?></a>
                     <?php endif; ?>
                 <?php endfor; ?>
 
                 <?php if ($page < $total_pages): ?>
-                    <a href="?page=<?php echo $page + 1; ?>" class="pagination-btn">Next</a>
+                    <a href="<?= pageLink($page + 1, $search, $tab) ?>" class="pagination-btn">Next</a>
                 <?php endif; ?>
             </div>
 
@@ -1391,43 +1418,53 @@ $result = $conn->query($sql);
             window.open(url, '_blank');
         }
 
-        // Search variables
-        let currentTab = 'all';
         let currentDomainId = null;
-
-        // Initialize search
-        document.addEventListener('DOMContentLoaded', function() {
-            filterCards();
-        });
+        let currentTab = <?= json_encode($tab) ?>;
+        let searchTimer;
+        let pendingSearch;
+        const searchInput = document.getElementById('searchInput');
 
         function switchTab(tab) {
             currentTab = tab;
-
-            // Update tab buttons
-            document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
-            document.getElementById('tab-' + tab).classList.add('active');
-
-            // Filter rows by domain type
-            filterCards();
+            scheduleSearch(0);
         }
 
-        function filterCards() {
-            const searchTerm = document.getElementById('searchInput').value.toLowerCase();
-            const rows = document.querySelectorAll('#dataTable tbody tr');
+        function highlightTab() {
+            document.querySelectorAll('.tab-btn').forEach(button =>
+                button.classList.toggle('active', button.id === 'tab-' + currentTab));
+        }
+        highlightTab();
 
-            rows.forEach(row => {
-                const text = row.textContent.toLowerCase();
-                const domainFor = row.getAttribute('data-domain-for');
+        function scheduleSearch(delay = 300) {
+            clearTimeout(searchTimer);
+            pendingSearch?.abort();
+            searchTimer = setTimeout(loadResults, delay);
+        }
 
-                const matchesSearch = text.includes(searchTerm);
-                const matchesTab = currentTab === 'all' || domainFor === currentTab;
-
-                if (matchesSearch && matchesTab) {
-                    row.style.display = '';
-                } else {
-                    row.style.display = 'none';
+        async function loadResults() {
+            const url = new URL(location.href);
+            url.searchParams.delete('page');
+            url.searchParams.set('q', searchInput.value.trim());
+            url.searchParams.set('tab', currentTab);
+            pendingSearch = new AbortController();
+            const { signal } = pendingSearch;
+            try {
+                const response = await fetch(url, { signal });
+                const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+                if (signal.aborted) return;
+                if (!response.ok || !doc.querySelector('#dataTable')) {
+                    location.assign(url);
+                    return;
                 }
-            });
+                for (const selector of ['#dataTable', '.pagination']) {
+                    document.querySelector(selector).replaceWith(doc.querySelector(selector));
+                }
+                updateDeleteButton();
+                highlightTab();
+                history.replaceState(null, '', url);
+            } catch (error) {
+                if (!signal.aborted) location.assign(url);
+            }
         }
 
         // Close modal when clicking outside
@@ -1444,74 +1481,6 @@ $result = $conn->query($sql);
             }
         });
 
-        // Real-time polling for new domains
-        let lastDomainId = 0;
-        const tableRows = document.querySelectorAll('#dataTable tbody tr');
-        if (tableRows.length > 0) {
-            const firstRow = tableRows[0];
-            const checkbox = firstRow.querySelector('.row-checkbox');
-            if (checkbox) {
-                lastDomainId = parseInt(checkbox.value);
-            }
-        }
-        const notificationSound = document.getElementById('notificationSound');
-
-        function checkForNewDomains() {
-            const formData = new FormData();
-            formData.append('last_id', lastDomainId);
-
-            fetch('check-new-domains.php', {
-                method: 'POST',
-                body: formData
-            })
-            .then(response => response.json())
-            .then(data => {
-                if (data.success && data.new_domains && data.new_domains.length > 0) {
-                    // Play notification sound
-                    notificationSound.play().catch(e => console.log('Audio play failed:', e));
-
-                    // Add new domains to table
-                    data.new_domains.forEach(domain => {
-                        addDomainToTable(domain);
-                        lastDomainId = domain.id;
-                    });
-
-                    // Refresh pagination
-                    filterCards();
-                }
-            })
-            .catch(error => console.error('Error checking for new domains:', error));
-        }
-
-        function addDomainToTable(domain) {
-            const tbody = document.querySelector('#dataTable tbody');
-            const expiryDate = getExpiryDate(domain.created_at);
-            const createdDate = new Date(domain.created_at).toLocaleString();
-            
-            const row = document.createElement('tr');
-            row.innerHTML = `
-                <td><input type="checkbox" class="row-checkbox" value="${domain.id}" onchange="updateDeleteButton()"></td>
-                <td><a href="#" onclick="showDetails(${domain.id})" style="color: #1e40af; text-decoration: none; font-weight: 500;">${domain.domain_name}</a></td>
-                <td>${domain.registration_tenure}</td>
-                <td>${domain.domain_for}</td>
-                <td>${domain.buying_as}</td>
-                <td>${domain.your_name}</td>
-                <td>${domain.unit_head_name}</td>
-                <td>$${domain.project_cost || '0'}</td>
-                <td>${domain.email_address}</td>
-                <td>${domain.brand_url || '-'}</td>
-                <td>${domain.customer_name}</td>
-                <td>${domain.customer_email}</td>
-                <td>${domain.client_number || '-'}</td>
-                <td>${createdDate}</td>
-            `;
-            
-            // Add row at the beginning of tbody
-            tbody.insertBefore(row, tbody.firstChild);
-        }
-
-        // Poll every 5 seconds
-        setInterval(checkForNewDomains, 5000);
     </script>
 
 </body>
